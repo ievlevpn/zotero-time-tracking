@@ -35,6 +35,9 @@ const ORPHAN_EVERY = 5;   // seconds between "is the book still open?" checks
 const MAX_STEP = 5;       // seconds; longer gaps mean the machine slept
 const MIN_SESSION = 60;   // seconds; anything shorter is a misclick, not reading
 const GOALS_SHOWN = 3;    // goals on an item's popup before the rest fold away
+const MAX_MIDNIGHT_SPLITS = 31; // cap overnight splitting so a huge edit cannot hang
+const MATCHER_TTL = 60000;      // ms before a popup refreshes collection-goal membership
+const PICKER_DEBOUNCE_MS = 80;  // debounce goal picker filtering on large libraries
 const DAY = 86400000;
 
 let active = false;       // between startup() and shutdown()
@@ -45,9 +48,13 @@ let columnKey = null;     // plugin ID, so keep what register*() returns
 let menuID = null;
 let itemMenuID = null;
 let collectionMenuID = null;
+let notifierID = null;
+let collectionsRev = 0;   // bumped on collection changes to invalidate goal matchers
 let db = null;            // the usable connection, or null
 let dbConn = null;        // every connection we open, usable or not — see openDB()
 const log = [];           // every session row, mirrored from the DB
+const totalsByItem = new Map(); // "libraryID/itemKey" → total seconds, kept O(1)
+const rowTotals = new WeakMap(); // row → { id, seconds } currently reflected in totalsByItem
 const goals = [];         // every goal row, likewise — there are only ever a few
 let timer = null;         // the single active timer, or null — see start()
 let ticker = null;        // the one interval, running for the whole session
@@ -159,6 +166,7 @@ async function openDB() {
 	const conn = new Zotero.DBConnection(Zotero.DataDirectory.getDatabase("time-tracker"));
 	dbConn = conn;
 	log.length = 0;    // a reopen must not double every session
+	totalsByItem.clear();
 	goals.length = 0;
 	try {
 		// Best effort: an old version's leftover -wal can make this fail with
@@ -171,6 +179,7 @@ async function openDB() {
 		for (const row of await conn.queryAsync("SELECT * FROM sessions ORDER BY started")) {
 			log.push(Object.fromEntries(COLS.map((c) => [c, row[c]])));  // rows are proxies
 		}
+		rebuildTotals();
 		for (const row of await conn.queryAsync("SELECT * FROM goals")) {
 			goals.push(Object.fromEntries(GOAL_COLS.map((c) => [c, row[c]])));
 		}
@@ -295,21 +304,98 @@ function cutAtMidnights(row) {
 	// so its span means nothing: "8h" entered at 20:00 is a claim about the day,
 	// not about the four hours after midnight. Nothing to divide honestly.
 	if (row.mode === "manual") return null;
+	if (!Number.isFinite(row.started) || !Number.isFinite(row.seconds)) return null;
 	const pieces = [];
 	let started = row.started, left = row.seconds;
 	while (started + left * 1000 > nextMidnight(started)) {
-		const head = Math.round((nextMidnight(started) - started) / 1000);
+		// A bogus or hand-edited multi-month duration must not loop thousands of
+		// times or spray fake sessions across years of history.
+		if (pieces.length >= MAX_MIDNIGHT_SPLITS) return null;
+		const next = nextMidnight(started);
+		if (!(next > started)) return null;
+		const head = Math.round((next - started) / 1000);
 		pieces.push({ started, seconds: head });
 		left -= head;
-		started = nextMidnight(started);
+		started = next;
 	}
 	if (!pieces.length) return null;
 	pieces.push({ started, seconds: left });
 	return pieces.some((p) => p.seconds < MIN_SESSION) ? null : pieces;
 }
 
+const rowKey = (r) => r.libraryID + "/" + r.itemKey;
 
-const totalFor = (item) => (item ? sumSeconds(log, { id: idOf(item) }) : 0);
+function addTotal(id, delta) {
+	if (!delta) return;
+	const next = (totalsByItem.get(id) || 0) + delta;
+	if (next) totalsByItem.set(id, next);
+	else totalsByItem.delete(id);
+}
+
+function rebuildTotals() {
+	totalsByItem.clear();
+	for (const r of log) {
+		const id = rowKey(r);
+		rowTotals.set(r, { id, seconds: r.seconds });
+		addTotal(id, r.seconds);
+	}
+}
+
+function syncRowTotal(row) {
+	const prev = rowTotals.get(row);
+	const id = rowKey(row);
+	if (prev) {
+		if (prev.id === id && prev.seconds === row.seconds) return;
+		addTotal(prev.id, -prev.seconds);
+	}
+	rowTotals.set(row, { id, seconds: row.seconds });
+	addTotal(id, row.seconds);
+}
+
+function dropRowTotal(row) {
+	const prev = rowTotals.get(row);
+	if (!prev) return;
+	addTotal(prev.id, -prev.seconds);
+	rowTotals.delete(row);
+}
+
+// O(1) lookup for the item-tree column and item-pane row. Includes any live
+// unsaved delta on the active timer's row so running and paused time stay exact.
+function totalFor(item) {
+	if (!item) return 0;
+	const id = idOf(item);
+	let total = totalsByItem.get(id) || 0;
+	if (timer && timer.row && rowKey(timer.row) === id) {
+		const prev = rowTotals.get(timer.row);
+		const banked = prev && prev.id === id ? prev.seconds : 0;
+		total += timer.row.seconds - banked;
+	}
+	return total;
+}
+
+// Execute a multi-row DB batch inside one SQLite transaction so repairs
+// (splitOldOvernights, reparentRows) commit once instead of per row.
+function runTx(ops) {
+	if (!db || !ops.length) return;
+	const conn = db;
+	if (typeof conn.executeTransaction === "function") {
+		conn.executeTransaction(async () => {
+			for (const [sql, params] of ops) await conn.queryAsync(sql, params);
+		}).catch(oops);
+		return;
+	}
+	(async () => {
+		await conn.queryAsync("BEGIN");
+		try {
+			for (const [sql, params] of ops) await conn.queryAsync(sql, params);
+			await conn.queryAsync("COMMIT");
+		}
+		catch (e) {
+			await conn.queryAsync("ROLLBACK").catch(() => {});
+			throw e;
+		}
+	})().catch(oops);
+}
 
 function addRow(item, mode, seconds, started = Date.now(), note = null) {
 	if (!db) return null;
@@ -319,6 +405,7 @@ function addRow(item, mode, seconds, started = Date.now(), note = null) {
 		title: item.getDisplayTitle(), mode, started, seconds: Math.round(seconds), note: note || null,
 	};
 	log.push(row);
+	syncRowTotal(row);
 	db.queryAsync(`INSERT INTO sessions (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`,
 		COLS.map((c) => row[c])).catch(oops);
 	return row;
@@ -362,6 +449,7 @@ const API = {
 // is not one of COLS and so never reaches SQL, and a save that would change
 // nothing is simply not made.
 function saveRow(row) {
+	syncRowTotal(row);
 	if (!db) return;   // nothing to write to; the in-memory log still has it
 	const written = [row.seconds, row.started, row.title, row.note || null].join("\u0000");
 	if (row.saved === written) return;
@@ -390,6 +478,7 @@ function dropGoal(goal) {
 function dropRow(row) {
 	const i = log.indexOf(row);
 	if (i >= 0) log.splice(i, 1);
+	dropRowTotal(row);
 	if (!db) return;
 	db.queryAsync("DELETE FROM sessions WHERE id = ?", [row.id]).catch(oops);
 }
@@ -401,6 +490,8 @@ function dropRow(row) {
 // anything Zotero can't resolve right now is left alone rather than guessed at.
 function reparentRows(resolve) {
 	let moved = 0;
+	const ops = [];
+	const goalUpsertSQL = `INSERT OR REPLACE INTO goals (${GOAL_COLS.join(", ")}) VALUES (${GOAL_COLS.map(() => "?").join(", ")})`;
 	for (const id of new Set(log.map((r) => r.libraryID + "/" + r.itemKey))) {
 		const cut = id.indexOf("/");
 		const libraryID = Number(id.slice(0, cut));
@@ -413,6 +504,7 @@ function reparentRows(resolve) {
 			r.libraryID = parent.libraryID;
 			r.itemKey = parent.key;
 			r.title = parent.title;
+			syncRowTotal(r);
 			moved++;
 		}
 		// A goal set on the standalone PDF moves too — unless the parent already
@@ -421,14 +513,22 @@ function reparentRows(resolve) {
 			if (g.scope !== "item" || g.libraryID !== libraryID || g.key !== key) continue;
 			const clash = goals.find((x) => x !== g && x.scope === "item" && x.period === g.period
 				&& x.libraryID === parent.libraryID && x.key === parent.key);
-			if (clash) dropGoal(g);
-			else { g.libraryID = parent.libraryID; g.key = parent.key; saveGoal(g); }
+			if (clash) {
+				const gi = goals.indexOf(g);
+				if (gi >= 0) goals.splice(gi, 1);
+				ops.push(["DELETE FROM goals WHERE id = ?", [g.id]]);
+			}
+			else {
+				g.libraryID = parent.libraryID;
+				g.key = parent.key;
+				g.updatedAt = Date.now();
+				ops.push([goalUpsertSQL, GOAL_COLS.map((c) => g[c] === undefined ? null : g[c])]);
+			}
 		}
-		if (db) {
-			db.queryAsync("UPDATE sessions SET libraryID = ?, itemKey = ?, title = ? WHERE libraryID = ? AND itemKey = ?",
-				[parent.libraryID, parent.key, parent.title, libraryID, key]).catch(oops);
-		}
+		ops.push(["UPDATE sessions SET libraryID = ?, itemKey = ?, title = ? WHERE libraryID = ? AND itemKey = ?",
+			[parent.libraryID, parent.key, parent.title, libraryID, key]]);
 	}
+	if (ops.length) runTx(ops);
 	return moved;
 }
 
@@ -479,6 +579,7 @@ function absorb() {
 	// below what a previous day already banked shrinks today's row to nothing and
 	// leaves yesterday's alone, which is the reading that needs no extra state.
 	timer.row.seconds = Math.round(Math.max(0, timer.counted - timer.rowBase));
+	syncRowTotal(timer.row);
 }
 
 // A sitting that runs through midnight belongs to both days. Close the row at
@@ -509,20 +610,33 @@ function splitAtMidnight() {
 function splitOldOvernights() {
 	if (!db) return 0;
 	let cut = 0;
+	const ops = [];
+	const insertSQL = `INSERT INTO sessions (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`;
 	for (const row of log.slice()) {
 		const pieces = cutAtMidnights(row);
 		if (!pieces) continue;
 		row.seconds = pieces[0].seconds;   // pieces[0] starts where the row already did
-		saveRow(row);
-		// A stand-in for the item: the log only reads these three off what it is
-		// handed, and a years-old session's item may be gone from the library.
-		const stub = { libraryID: row.libraryID, key: row.itemKey, getDisplayTitle: () => row.title };
-		for (const p of pieces.slice(1)) addRow(stub, row.mode, p.seconds, p.started, null);
+		syncRowTotal(row);
+		row.saved = [row.seconds, row.started, row.title, row.note || null].join("\u0000");
+		ops.push(["UPDATE sessions SET seconds = ?, started = ?, title = ?, note = ? WHERE id = ?",
+			[row.seconds, row.started, row.title, row.note || null, row.id]]);
+		for (const p of pieces.slice(1)) {
+			const extra = {
+				id: Zotero.Utilities.randomString(12),
+				libraryID: row.libraryID, itemKey: row.itemKey,
+				title: row.title, mode: row.mode, started: p.started,
+				seconds: Math.round(p.seconds), note: null,
+			};
+			log.push(extra);
+			syncRowTotal(extra);
+			ops.push([insertSQL, COLS.map((c) => extra[c])]);
+		}
 		cut++;
 	}
 	// The log is loaded in started order and the new halves were appended; put it
 	// back, so a day's sessions still read down the page in the order they ran.
 	if (cut) log.sort((a, b) => a.started - b.started);
+	if (ops.length) runTx(ops);
 	return cut;
 }
 
@@ -949,7 +1063,10 @@ function paint() {
 		// second: both displays freeze for good. Guard per bar, drop on failure.
 		if (!safe(() => paintBar(bar), false)) bars.delete(key);
 	}
-	if (panel) safe(() => { if (panel.el.isConnected) panel.refresh(); else closePanel(); });
+	if (panel) {
+		if (safe(() => !!panel.el.isConnected, false)) safe(() => panel.refresh());
+		else closePanel();
+	}
 	if (historyWin && !historyWin.closed) safe(historyTick);
 	safe(autoMini);
 }
@@ -996,10 +1113,14 @@ function togglePanel(reader, doc, btn) {
 
 function closePanel() {
 	if (!panel) return;
-	safe(panel.flush);   // a half-typed note is still a note
-	panel.cleanup();
-	panel.el.remove();
+	// Clear `panel` before touching any DOM node or listener: if the document
+	// was already torn down into a Gecko DeadObject, throwing here would wedge
+	// `panel` forever and keep every 1 Hz tick failing on it.
+	const p = panel;
 	panel = null;
+	safe(p.flush);   // a half-typed note is still a note
+	safe(() => p.cleanup());
+	safe(() => p.el.remove());
 }
 
 function openPanel(reader, doc, btn) {
@@ -1149,8 +1270,10 @@ function watchOutside(reader, doc, box, btn) {
 	}
 	return () => {
 		for (const d of docs) {
-			d.removeEventListener("pointerdown", onDown, true);
-			d.removeEventListener("keydown", onKey, true);
+			safe(() => {
+				d.removeEventListener("pointerdown", onDown, true);
+				d.removeEventListener("keydown", onKey, true);
+			});
 		}
 	};
 }
@@ -1267,7 +1390,7 @@ function fillPanel(doc, box, item, reader) {
 		}
 		wrap.hidden = i >= GOALS_SHOWN;
 		box.insertBefore(wrap, add);
-		return { g, wrap, label, value, fill, mark };
+		return { g, wrap, label, value, fill, mark, matches: null, title: null, matcherAt: 0, rev: -1 };
 	});
 
 	if (mine.length > GOALS_SHOWN) {
@@ -1403,11 +1526,20 @@ function fillPanel(doc, box, item, reader) {
 	// adjusted, and nothing is counting until Start.
 	let armed = false;
 	let key = null;
+	let noteSized = false;
 	const refresh = () => {
+		const now = Date.now();
 		for (const b of bars) {
-			const matches = goalMatcher(b.g);
-			const { done, ratio } = matches ? goalProgress(log, b.g, matches, Date.now()) : { done: 0, ratio: 0 };
-			b.label.textContent = `${b.g.scope === "item" ? "Goal" : goalTitle(b.g) || "Goal"} ${periodLabel[b.g.period]}`;
+			// Cache collection-goal membership across 1 Hz ticks; recompute only
+			// when the popup opens, collections change, or the TTL expires.
+			if (!b.matcherAt || b.rev !== collectionsRev || now - b.matcherAt >= MATCHER_TTL) {
+				b.matches = goalMatcher(b.g);
+				b.title = b.g.scope === "item" ? "Goal" : goalTitle(b.g) || "Goal";
+				b.matcherAt = now;
+				b.rev = collectionsRev;
+			}
+			const { done, ratio } = b.matches ? goalProgress(log, b.g, b.matches, now) : { done: 0, ratio: 0 };
+			b.label.textContent = `${b.title} ${periodLabel[b.g.period]}`;
 			b.value.textContent = `${fmtTotal(done) || "0m"} / ${fmtTotal(b.g.seconds)}`;
 			b.fill.style.width = Math.round(ratio * 100) + "%";
 			b.fill.className = ratio >= 1 ? "done" : "";
@@ -1425,13 +1557,24 @@ function fillPanel(doc, box, item, reader) {
 		// at the end anyway. Nothing here is urgent enough to interrupt someone
 		// mid-sentence — it can all wait for the blur.
 		const held = safe(() => doc.activeElement === noteInput, false);
+		const wasHidden = noteBox.hidden;
 		noteBox.hidden = !jotting;
+		let noteChanged = false;
 		if (!jotting) {
-			noteInput.value = "";   // the session it belonged to is over and saved
+			if (noteInput.value !== "") { noteInput.value = ""; noteChanged = true; }
 			noteDirty = false;
+			noteSized = false;
 		}
-		else if (!held && !noteDirty && noteInput.value !== (jotting.note || "")) noteInput.value = jotting.note || "";
-		if (!held) growNote();
+		else if (!held && !noteDirty && noteInput.value !== (jotting.note || "")) {
+			noteInput.value = jotting.note || "";
+			noteChanged = true;
+		}
+		// Only measure/resize when the box is visible and just appeared or its
+		// text changed, avoiding a forced layout reflow every second while idle.
+		if (jotting && !held && (wasHidden || noteChanged || !noteSized)) {
+			growNote();
+			noteSized = true;
+		}
 		const tagName = readTag();
 		const isRead = tagName && safe(() => item.hasTag(tagName), false);
 		readBtn.textContent = isRead ? `✓ Read` : "✓ Mark as read";
@@ -2223,8 +2366,8 @@ function reveal(g) {
 	});
 }
 
-function goalRow(doc, win, g, now) {
-	const matches = goalMatcher(g);
+function goalRow(doc, win, g, now, cachedMatches) {
+	const matches = cachedMatches !== undefined ? cachedMatches : goalMatcher(g);
 	const name = goalTitle(g);
 	const { done, ratio, complete } = matches ? goalProgress(log, g, matches, now) : { done: 0, ratio: 0 };
 
@@ -2293,14 +2436,21 @@ function goalPicker(doc, win) {
 	search.placeholder = "Filter…";
 	const list = el(doc, "div", "picker");
 	const cancel = el(doc, "button", null, "Cancel");
-	cancel.addEventListener("click", () => { goalPick = null; safe(() => buildHistory(win)); });
+	let filterTimer = null;
+	cancel.addEventListener("click", () => {
+		if (filterTimer) { safe(() => win.clearTimeout(filterTimer)); filterTimer = null; }
+		goalPick = null;
+		safe(() => buildHistory(win));
+	});
 	box.append(search, list, cancel);
 
 	let choices = null;   // null while loading
 	const render = () => {
+		if (!box.isConnected) return;
 		list.replaceChildren();
 		if (!choices) return list.append(el(doc, "div", "rt-muted", "Loading…"));
-		const shown = choices.filter((c) => fuzzy(search.value.trim().toLowerCase(), c.title.toLowerCase()));
+		const q = search.value.trim().toLowerCase();
+		const shown = q ? choices.filter((c) => fuzzy(q, c.lower)) : choices;
 		if (!shown.length) {
 			list.append(el(doc, "div", "rt-muted", choices.length ? "Nothing matches." : "Nothing to choose from."));
 			return;
@@ -2309,6 +2459,7 @@ function goalPicker(doc, win) {
 			const row = el(doc, "div", "item");
 			row.append(el(doc, "span", "t", c.title));
 			row.addEventListener("click", () => {
+				if (filterTimer) { safe(() => win.clearTimeout(filterTimer)); filterTimer = null; }
 				goalPick = null;
 				startGoal({ libraryID: c.libraryID, scope: wanted, key: c.key, title: c.title });
 			});
@@ -2317,11 +2468,18 @@ function goalPicker(doc, win) {
 		// No silent truncation: say what the filter is hiding.
 		if (shown.length > 40) list.append(el(doc, "div", "rt-muted", `+${shown.length - 40} more — keep typing`));
 	};
-	search.addEventListener("input", render);
+	search.addEventListener("input", () => {
+		if (filterTimer) { safe(() => win.clearTimeout(filterTimer)); filterTimer = null; }
+		if (win && win.setTimeout) filterTimer = win.setTimeout(() => { filterTimer = null; safe(render); }, PICKER_DEBOUNCE_MS);
+		else safe(render);
+	});
 	render();
 
 	const ready = (found) => {
-		choices = found.filter((c) => c.title && !taken.has(c.libraryID + "/" + c.key));
+		if (!box.isConnected) return;
+		choices = found
+			.filter((c) => c.title && !taken.has(c.libraryID + "/" + c.key))
+			.map((c) => ({ ...c, lower: c.title.toLowerCase() }));
 		choices.sort((a, b) => a.title.localeCompare(b.title));
 		safe(render);
 		safe(() => search.focus());
@@ -2330,10 +2488,30 @@ function goalPicker(doc, win) {
 		ready(safe(() => Zotero.Collections.getByLibrary(libraryID, true)
 			.map((c) => ({ libraryID: c.libraryID, key: c.key, title: c.name })), []));
 	} else {
-		// Items load asynchronously; the list fills itself in when they arrive.
-		safe(() => Zotero.Items.getAll(libraryID, true).then(
-			(items) => safe(() => ready(items.filter((i) => i.isRegularItem())
-				.map((i) => ({ libraryID: i.libraryID, key: i.key, title: i.getDisplayTitle() })))),
+		// Query titles directly via SQL rather than calling Zotero.Items.getAll(),
+		// which would hydrate the entire library into Zotero's item cache.
+		const sql = "SELECT i.itemID AS itemID, i.libraryID AS libraryID, i.key AS key, "
+			+ "COALESCE(t.title, st.title, '') AS title "
+			+ "FROM items i "
+			+ "LEFT JOIN ("
+			+ "SELECT d.itemID AS itemID, v.value AS title "
+			+ "FROM itemData d JOIN itemDataValues v ON v.valueID = d.valueID "
+			+ "WHERE d.fieldID IN (SELECT fieldID FROM fields WHERE fieldName IN ('title','caseName','nameOfAct','subject')) "
+			+ "GROUP BY d.itemID"
+			+ ") t ON t.itemID = i.itemID "
+			+ "LEFT JOIN ("
+			+ "SELECT d.itemID AS itemID, v.value AS title "
+			+ "FROM itemData d JOIN itemDataValues v ON v.valueID = d.valueID "
+			+ "WHERE d.fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'shortTitle') "
+			+ "GROUP BY d.itemID"
+			+ ") st ON st.itemID = i.itemID "
+			+ "WHERE i.libraryID = ? "
+			+ "AND i.itemTypeID NOT IN (SELECT itemTypeID FROM itemTypes WHERE typeName IN ('attachment','note','annotation')) "
+			+ "AND i.itemID NOT IN (SELECT itemID FROM deletedItems)";
+		safe(() => Zotero.DB.queryAsync(sql, [libraryID]).then(
+			(rows) => safe(() => ready((rows || []).map((r) => ({
+				libraryID: r.libraryID, key: r.key, title: r.title || "",
+			})))),
 			oops));
 	}
 	return box;
@@ -2377,8 +2555,10 @@ function buildGoals(doc, win) {
 	// through, what is a project taking, how much am I reading at all — and what
 	// is already behind me.
 	const finished = [], sections = { item: [], collection: [], all: [] };
+	const matchers = new Map();
 	for (const g of goals) {
 		const matches = goalMatcher(g);
+		matchers.set(g, matches);
 		const { done } = matches ? goalProgress(log, g, matches, now) : { done: 0 };
 		(goalDone(g, done) ? finished : sections[g.scope]).push(g);
 	}
@@ -2396,7 +2576,7 @@ function buildGoals(doc, win) {
 		head.append(label, el(doc, "span", "rt-muted", String(list.length)));
 		const body = el(doc, "div");
 		body.hidden = folded;
-		for (const g of list.sort(order)) body.append(goalRow(doc, win, g, now));
+		for (const g of list.sort(order)) body.append(goalRow(doc, win, g, now, matchers.get(g)));
 		head.addEventListener("click", () => safe(() => {
 			folded = !folded;
 			body.hidden = folded;
@@ -2666,11 +2846,20 @@ function buildHistory(win) {
 
 			const list = el(doc, "div", "sessions");
 			list.hidden = true;
-			for (const r of e.rows.slice().sort((a, b) => a.started - b.started)) {
-				list.append(sessionRow(doc, win, r));
-			}
-
-			row.addEventListener("click", () => { list.hidden = !list.hidden; caret.textContent = list.hidden ? "▸" : "▾"; });
+			// Populate session rows lazily on first expand so rendering hundreds
+			// of days (or jumping to an old date) does not eagerly build thousands
+			// of hidden DOM nodes and Intl time formatters.
+			let filled = false;
+			row.addEventListener("click", () => {
+				if (!filled) {
+					filled = true;
+					for (const r of e.rows.slice().sort((a, b) => a.started - b.started)) {
+						list.append(sessionRow(doc, win, r));
+					}
+				}
+				list.hidden = !list.hidden;
+				caret.textContent = list.hidden ? "▸" : "▾";
+			});
 			doc.body.append(row, list);
 		}
 	}
@@ -2705,6 +2894,10 @@ function startup({ id }) {
 	openDB().catch(oops);
 	onRenderToolbar = renderButton;
 	Zotero.Reader.registerEventListener("renderToolbar", onRenderToolbar, id);
+	if (Zotero.Notifier && Zotero.Notifier.registerObserver) {
+		notifierID = safe(() => Zotero.Notifier.registerObserver(
+			{ notify: () => { collectionsRev++; } }, ["collection", "collection-item"]), null);
+	}
 	ticker = setInterval(pulse, 1000);
 	infoRowID = Zotero.ItemPaneManager.registerInfoRow({
 		rowID: "reading-time",
@@ -2823,6 +3016,10 @@ async function shutdown() {
 		Zotero.Reader.unregisterEventListener("renderToolbar", onRenderToolbar);
 	}
 	onRenderToolbar = null;
+	if (notifierID && Zotero.Notifier && Zotero.Notifier.unregisterObserver) {
+		safe(() => Zotero.Notifier.unregisterObserver(notifierID));
+	}
+	notifierID = null;
 	if (infoRowID) Zotero.ItemPaneManager.unregisterInfoRow(infoRowID);
 	if (columnKey) Zotero.ItemTreeManager.unregisterColumn(columnKey);
 	if (menuID) Zotero.MenuManager.unregisterMenu(menuID);
@@ -2837,6 +3034,7 @@ async function shutdown() {
 	// walking away from an open connection is what hangs the quit.
 	await closeDB();
 	log.length = 0;
+	totalsByItem.clear();
 }
 
 function install() {}
@@ -2849,13 +3047,15 @@ if (typeof module !== "undefined") {
 	// is what catches an edit that quietly deletes a function everything calls.
 	module.exports.__internals = {
 		start, stop, tick, paint, setPaused, nextPhase, checkOrphaned, buildHistory, openPanel, closePanel,
-		reparentRows, splitOldOvernights, saveRow, idFor, readerOpenFor, adoptOpenNotes, shutdown, log, goals, bars,
+		reparentRows, splitOldOvernights, saveRow, addRow, dropRow, totalFor, rebuildTotals, totalsByItem,
+		idFor, readerOpenFor, adoptOpenNotes, shutdown, log, goals, bars,
 		setView: (v) => { historyView = v; },
 		setPick: (v) => { goalPick = v; },
 		toggleRead, autoMini, reveal,
 		setFolded: (v) => { miniFolded = v; },
 		commitGoal, toggleComplete, applyReadTag, checkGoals, editSession, splitAtMidnight,
 		setActive: (v) => { active = v; }, setDB: (v) => { db = v; }, getTimer: () => timer,
+		getPanel: () => panel,
 		setRegistered: (col, row) => { columnKey = col; infoRowID = row; },
 		API,
 	};

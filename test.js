@@ -542,13 +542,26 @@ const doc = fakeDoc();
 I.buildHistory({ document: doc });
 assert.strictEqual(drawn(doc.body, "day"), 2, "one header per day");
 assert.strictEqual(drawn(doc.body, "item"), 2, "and its items under it — not just the header");
-assert.strictEqual(drawn(doc.body, "sessions"), 2, "each with its sessions");
+assert.strictEqual(drawn(doc.body, "sessions"), 2, "each with its sessions container");
+// Session rows are built lazily when an item is expanded, not eagerly while hidden.
+assert.ok(doc.body.children.filter((c) => c.className === "sessions").every((s) => s.children.length === 0),
+	"hidden session lists start empty until expanded");
+for (const row of doc.body.children.filter((c) => c.className === "item")) {
+	row.listeners.click.forEach((fn) => fn());
+}
 
 // A session's note is drawn under it, and an empty one still offers the slot.
 const notes = [];
 const walk = (n) => { if ((n.className || "").startsWith("snote")) notes.push(n); (n.children || []).forEach(walk); };
 doc.body.children.forEach(walk);
-assert.strictEqual(notes.length, 2, "every session has a note line");
+assert.strictEqual(notes.length, 2, "every session has a note line once expanded");
+// Collapsing and expanding again reuses the built rows rather than doubling them.
+for (const row of doc.body.children.filter((c) => c.className === "item")) {
+	row.listeners.click.forEach((fn) => fn());
+	row.listeners.click.forEach((fn) => fn());
+}
+assert.ok(doc.body.children.filter((c) => c.className === "sessions").every((s) => s.children.length === 1),
+	"re-expanding does not duplicate session rows");
 assert.ok(notes.some((n) => n.textContent.includes("coinage")), "the written note is shown");
 assert.ok(notes.some((n) => n.className.includes("snote-blank")), "an unwritten one is an invitation, not a blank");
 
@@ -1222,4 +1235,87 @@ assert.strictEqual(I.log.length, 0, "and a typed zero still deletes it");
 I.setDB(null);
 assert.strictEqual(I.API.addFeedSession(900), false, "nothing to write to, nothing kept");
 
-console.log("ok");
+// --- cutAtMidnights cap: huge or corrupt durations never loop unboundedly --
+assert.strictEqual(cutAtMidnights({ started: lateEve, seconds: 1000 * 86400 }), null,
+	"a 1000-day bogus duration is refused rather than looping a thousand times");
+assert.strictEqual(cutAtMidnights({ started: lateEve, seconds: 32 * 86400 }), null,
+	"spans crossing more than 31 midnights are capped");
+assert.strictEqual(cutAtMidnights({ started: NaN, seconds: 3600 }), null, "NaN start rejected");
+assert.strictEqual(cutAtMidnights({ started: lateEve, seconds: Infinity }), null, "Infinity seconds rejected");
+const monthSpan = cutAtMidnights({ started: lateEve, seconds: 31 * 86400 });
+assert.strictEqual(monthSpan.length, 32, "up to 31 midnight cuts still divide cleanly");
+assert.strictEqual(monthSpan.reduce((t, p) => t + p.seconds, 0), 31 * 86400, "total preserved at cap");
+
+// --- O(1) totalsByItem cache stays strictly in sync across every mutation --
+const txLog = [];
+I.setDB({ queryAsync: (sql) => { txLog.push(sql.trim().split(/\s+/)[0]); return Promise.resolve([]); } });
+I.log.length = 0;
+I.rebuildTotals();
+const expectSynced = (item, label) => {
+	assert.strictEqual(I.totalFor(item), sumSeconds(I.log, { id: item.libraryID + "/" + item.key }), label);
+};
+
+// addRow / saveRow / dropRow
+const a1 = I.addRow(book, "manual", 600, midday);
+const a2 = I.addRow(book, "stopwatch", 900, midday + 1000);
+const b1 = I.addRow(book2, "manual", 1200, midday);
+expectSynced(book, "addRow updates totalsByItem");
+expectSynced(book2, "separate item tracked independently");
+a1.seconds = 1500;
+I.saveRow(a1);
+expectSynced(book, "saveRow updates totalsByItem by exact delta");
+I.dropRow(a2);
+expectSynced(book, "dropRow subtracts removed row");
+
+// reparentRows moves totals between item keys and wraps DB writes in BEGIN/COMMIT
+const orphanPdf = { id: 99, libraryID: 1, key: "ORPHAN", getDisplayTitle: () => "x.pdf" };
+I.addRow(orphanPdf, "stopwatch", 450, midday);
+expectSynced(orphanPdf, "orphan PDF tracked before reparent");
+txLog.length = 0;
+I.reparentRows((lib, key) => (key === "ORPHAN" ? { libraryID: 1, key: "BOOK", title: "Book" } : null));
+expectSynced(orphanPdf, "old key cleared after reparent");
+expectSynced(book, "parent key gained reparented seconds");
+
+// splitOldOvernights preserves totals and batches writes in one transaction
+const over = I.addRow(book, "stopwatch", 3600, lateEve);
+expectSynced(book, "overnight row before split");
+assert.strictEqual(I.splitOldOvernights(), 1);
+expectSynced(book, "totals unchanged after midnight split");
+
+// Live running & paused timer stays exact through tick(), pause(), stop()
+I.start("stopwatch", book);
+I.getTimer().counted = 300;
+I.tick();
+expectSynced(book, "live running timer reflected in O(1) totalFor");
+I.setPaused(true);
+expectSynced(book, "paused timer reflected in O(1) totalFor");
+I.stop();
+expectSynced(book, "stopped timer kept in totalsByItem");
+// Short session dropped on stop() subtracts cleanly
+I.start("stopwatch", book);
+I.getTimer().counted = 20;
+I.tick();
+expectSynced(book, "live short timer reflected before stop");
+I.stop();
+expectSynced(book, "dropped short session removed from totalsByItem");
+
+// Dead-object wedge: throwing isConnected & cleanup still clears panel cleanly
+const deadDoc = fakeDoc();
+const deadBtn = node("button");
+deadBtn.getBoundingClientRect = () => ({ bottom: 20, left: 10 });
+I.openPanel(reader, deadDoc, deadBtn);
+const p = I.getPanel();
+assert.ok(p, "panel is open");
+Object.defineProperty(p.el, "isConnected", {
+	get() { throw new TypeError("can't access dead object"); },
+});
+p.cleanup = () => { throw new TypeError("can't access dead object"); };
+assert.doesNotThrow(() => I.paint(), "paint() handles dead-object panel without throwing");
+assert.strictEqual(I.getPanel(), null, "dead panel is cleared instead of staying wedged");
+
+// Verify async BEGIN/COMMIT transaction wrapper ran for reparentRows & splitOldOvernights
+setTimeout(() => {
+	assert.ok(txLog.includes("BEGIN") && txLog.includes("COMMIT"),
+		"multi-row DB mutations wrap in BEGIN/COMMIT: " + txLog.join(","));
+	console.log("ok");
+}, 0);
